@@ -2,7 +2,7 @@
 // @id                  remember-apps-in-tray
 // @name                Remember Apps in Tray
 // @description         Right-click Close to remember which apps should go to the tray when minimized.
-// @version             1.1
+// @version             1.2
 // @author              RoccoZero
 // @github              https://github.com/RoccoZero
 // @include             windhawk-mod-elevated.exe
@@ -14,25 +14,36 @@
 /*
 # Remember Apps in Tray
 
-- **Right-click × (Close)** to remember the application and send the current
-  window to the tray. Future windows of that type go to the tray when minimized,
-  even after Windhawk restarts.
+- **Right-click × (Close)** to save a rule and send the window to the tray.
+  The rule appears immediately in the mod's tray menu and applies on future
+  minimizes. For Edge and Chrome, this shortcut also saves the current title
+  so browser apps with different titles stay separate.
 - **Right-click — (Minimize)** to send just this window to the tray. You can
   disable this shortcut in Settings if you already use another mod for it.
 - **Left-click a window's tray icon** to restore it. **Right-click** for Restore,
   Close window, or Forget this rule. Close window asks the application to close
   normally, so it can still prompt you to save.
-- **Click the Remember Apps in Tray icon** to view and remove saved rules.
-  Forgetting a rule also restores windows hidden under that rule.
+- **Click the Remember Apps in Tray icon** to see rules from Settings and
+  remove rules saved by right-clicking Close. Forgetting a saved rule restores
+  windows matched by that rule.
 
 In Windhawk Settings, **Send to tray on Close** also sends remembered windows
 to the tray when you left-click their title-bar Close button. This is off by
 default. Keyboard shortcuts such as Alt+F4 still close the window normally.
 
-Rules match the executable's full path and the window class. A rule applies to
-all windows with that combination, so browser windows that share a class
-cannot be selected individually. Shortcuts support standard caption buttons
-on Windows 10 and 11.
+### Application rules
+
+In **Settings → Application rules**, add one entry per application or title.
+For example, enter **msedge.exe regex:^Chatwoot$** to match the Edge window
+whose title is exactly Chatwoot. Other Edge windows keep their usual behavior.
+
+- **msedge.exe** matches every eligible Edge window.
+- **msedge.exe Chatwoot** matches Edge titles containing Chatwoot, ignoring case.
+- **msedge.exe regex:^Chatwoot$** uses a case-sensitive ECMAScript expression.
+
+Use the actual Windows window title. The rules apply when you minimize a
+matching window. Enable **Send to tray on Close** to apply them to a left
+click on × as well. Caption shortcuts work on Windows 10 and 11.
 
 Windhawk 2.0 uses its elevated tool host when available so the shortcuts also
 work on elevated applications. A regular Windhawk installation can start the
@@ -56,7 +67,13 @@ windows that were hidden before it exited.
   $name: Right-click Minimize to send a window to the tray
 - closeToTray: false
   $name: Send to tray on Close
-  $description: Left-clicking the title-bar Close button hides remembered windows.
+  $description: Left-clicking the title-bar Close button hides windows that match an application rule.
+- applicationRules: [""]
+  $name: Application rules
+  $description: >-
+    One rule per row. Enter an executable, an executable followed by part of the
+    window title, or an executable followed by regex: and an ECMAScript title
+    expression. Example: msedge.exe regex:^Chatwoot$
 */
 // ==/WindhawkModSettings==
 
@@ -67,6 +84,8 @@ windows that were hidden before it exited.
 
 #include <algorithm>
 #include <array>
+#include <optional>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -86,14 +105,32 @@ constexpr UINT kStopMessage = WM_APP + 4;
 constexpr UINT_PTR kMaintenanceTimer = 1;
 constexpr UINT kRulesIcon = 1;
 
+bool EqualIgnoringCase(std::wstring_view left, std::wstring_view right) {
+    return left.size() == right.size() &&
+           (left.empty() || CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+                                                 right.data(), static_cast<int>(right.size()), TRUE) == CSTR_EQUAL);
+}
+
 struct Rule {
     std::wstring path;
     std::wstring windowClass;
+    std::wstring title;
+
+    bool Matches(const Rule& window) const {
+        return EqualIgnoringCase(path, window.path) && EqualIgnoringCase(windowClass, window.windowClass) &&
+               (title.empty() || title == window.title);
+    }
 
     bool operator==(const Rule& other) const {
-        return CompareStringOrdinal(path.c_str(), -1, other.path.c_str(), -1, TRUE) == CSTR_EQUAL &&
-               CompareStringOrdinal(windowClass.c_str(), -1, other.windowClass.c_str(), -1, TRUE) == CSTR_EQUAL;
+        return Matches(other) && title == other.title;
     }
+};
+
+struct ApplicationRule {
+    std::wstring text;
+    std::wstring executable;
+    std::wstring title;
+    std::optional<std::wregex> expression;
 };
 
 enum class Action : WPARAM { Hide, Remember, CloseToTray };
@@ -135,6 +172,7 @@ UINT g_nextIconId = kRulesIcon + 1;
 Gesture g_rightGesture;
 Gesture g_leftGesture;
 std::vector<Rule> g_rules;
+std::vector<ApplicationRule> g_applicationRules;
 std::vector<TrayWindow> g_windows;
 std::vector<PendingMinimize> g_pendingMinimizes;
 
@@ -152,7 +190,7 @@ bool IsAppWindow(HWND hwnd) {
            !(exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && !cloaked;
 }
 
-Rule GetRule(HWND hwnd) {
+Rule GetWindowIdentity(HWND hwnd) {
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -170,11 +208,135 @@ Rule GetRule(HWND hwnd) {
         return {};
     }
 
-    return {std::wstring(path, length), windowClass};
+    wchar_t title[512]{};
+    GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+    return {std::wstring(path, length), windowClass, title};
+}
+
+std::wstring_view ExecutableName(std::wstring_view path) {
+    size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring_view::npos ? path : path.substr(slash + 1);
+}
+
+auto FindSavedRule(const Rule& window) {
+    return std::ranges::find_if(g_rules, [&](const Rule& rule) { return rule.Matches(window); });
+}
+
+bool MatchesApplicationRule(const ApplicationRule& rule, const Rule& window) {
+    if (!EqualIgnoringCase(rule.executable, ExecutableName(window.path))) {
+        return false;
+    }
+
+    if (rule.expression) {
+        try {
+            return std::regex_search(window.title, *rule.expression);
+        } catch (const std::regex_error&) {
+            return false;
+        }
+    }
+
+    if (rule.title.empty()) {
+        return true;
+    }
+
+    return std::ranges::search(window.title, rule.title, [](wchar_t left, wchar_t right) {
+        return EqualIgnoringCase({&left, 1}, {&right, 1});
+    }).begin() != window.title.end();
+}
+
+bool HasRules() {
+    return !g_rules.empty() || !g_applicationRules.empty();
 }
 
 bool IsRemembered(HWND hwnd) {
-    return !g_rules.empty() && std::ranges::find(g_rules, GetRule(hwnd)) != g_rules.end();
+    if (!HasRules()) {
+        return false;
+    }
+
+    Rule window = GetWindowIdentity(hwnd);
+    return FindSavedRule(window) != g_rules.end() ||
+           std::ranges::any_of(g_applicationRules, [&](const ApplicationRule& rule) { return MatchesApplicationRule(rule, window); });
+}
+
+std::wstring_view TrimRule(std::wstring_view text) {
+    size_t start = text.find_first_not_of(L" \t");
+    if (start == std::wstring_view::npos) {
+        return {};
+    }
+
+    return text.substr(start, text.find_last_not_of(L" \t") - start + 1);
+}
+
+void LoadApplicationRules() {
+    g_applicationRules.clear();
+    for (int i = 0; i < static_cast<int>(kMaxRules); ++i) {
+        PCWSTR setting = Wh_GetStringSetting(L"applicationRules[%d]", i);
+        std::wstring text(TrimRule(setting));
+        Wh_FreeStringSetting(setting);
+
+        if (text.empty()) {
+            continue;
+        }
+
+        size_t space = text.find_first_of(L" \t");
+        ApplicationRule rule{.text = text, .executable = text.substr(0, space)};
+        if (space != std::wstring::npos) {
+            std::wstring_view title = TrimRule(std::wstring_view(text).substr(space + 1));
+            if (title.starts_with(L"regex:")) {
+                title.remove_prefix(6);
+                if (title.empty() || title.size() > 512) {
+                    Wh_Log(L"Invalid title expression in application rule %d", i + 1);
+                    continue;
+                }
+
+                try {
+                    rule.expression.emplace(title.begin(), title.end(), std::regex::ECMAScript | std::regex::optimize);
+                } catch (const std::regex_error&) {
+                    Wh_Log(L"Invalid title expression in application rule %d", i + 1);
+                    continue;
+                }
+            } else {
+                rule.title = title;
+            }
+        }
+
+        g_applicationRules.push_back(std::move(rule));
+    }
+}
+
+std::wstring EncodeTitle(std::wstring_view title) {
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    std::wstring encoded;
+    for (wchar_t character : title) {
+        unsigned int value = character;
+        if (character == L'%' || character == L'|' || character == L'>' || character < L' ') {
+            encoded += {L'%', hex[value >> 4], hex[value & 0xF]};
+        } else {
+            encoded += character;
+        }
+    }
+
+    return encoded;
+}
+
+std::wstring DecodeTitle(std::wstring_view encoded) {
+    constexpr std::wstring_view hex = L"0123456789abcdef";
+    std::wstring title;
+    for (size_t i = 0; i < encoded.size(); ++i) {
+        if (encoded[i] == L'%' && i + 2 < encoded.size()) {
+            size_t high = hex.find(encoded[i + 1]);
+            size_t low = hex.find(encoded[i + 2]);
+            if (high < 16 && low < 16) {
+                title += static_cast<wchar_t>(high * 16 + low);
+                i += 2;
+                continue;
+            }
+        }
+
+        title += encoded[i];
+    }
+
+    return title;
 }
 
 void LoadRules() {
@@ -186,7 +348,13 @@ void LoadRules() {
         std::wstring_view line = rules.substr(0, end);
         size_t separator = line.find(L'|');
         if (separator != 0 && separator != std::wstring_view::npos && separator + 1 < line.size()) {
-            Rule rule{std::wstring(line.substr(0, separator)), std::wstring(line.substr(separator + 1))};
+            auto classAndTitle = line.substr(separator + 1);
+            size_t titleSeparator = classAndTitle.find(L'|');
+            Rule rule{std::wstring(line.substr(0, separator)), std::wstring(classAndTitle.substr(0, titleSeparator))};
+            if (titleSeparator != std::wstring_view::npos) {
+                rule.title = DecodeTitle(classAndTitle.substr(titleSeparator + 1));
+            }
+
             if (std::ranges::find(g_rules, rule) == g_rules.end()) {
                 g_rules.push_back(std::move(rule));
             }
@@ -199,7 +367,12 @@ void LoadRules() {
 bool SaveRules(std::vector<Rule> rules) {
     std::wstring value;
     for (const Rule& rule : rules) {
-        value += rule.path + L'|' + rule.windowClass + L'>';
+        value += rule.path + L'|' + rule.windowClass;
+        if (!rule.title.empty()) {
+            value += L'|' + EncodeTitle(rule.title);
+        }
+
+        value += L'>';
     }
 
     if (rules.size() > kMaxRules || value.size() > kMaxRuleChars ||
@@ -250,10 +423,10 @@ void DeleteIcon(UINT id) {
 }
 
 void UpdateRulesIcon() {
-    if (g_rules.empty() && g_rulesIconAdded) {
+    if (!HasRules() && g_rulesIconAdded) {
         DeleteIcon(kRulesIcon);
         g_rulesIconAdded = false;
-    } else if (!g_rules.empty() && !g_rulesIconAdded) {
+    } else if (HasRules() && !g_rulesIconAdded) {
         g_rulesIconAdded = AddIcon(kRulesIcon, L"Remember Apps in Tray — saved rules");
     }
 }
@@ -302,14 +475,14 @@ bool HideWindow(HWND hwnd) {
     return true;
 }
 
-void ForgetRule(const Rule& rule) {
+void ForgetRule(Rule rule) {
     auto rules = g_rules;
     if (!std::erase(rules, rule) || !SaveRules(std::move(rules))) {
         return;
     }
 
     for (auto& window : g_windows) {
-        if (IsTracked(window.hwnd) && GetRule(window.hwnd) == rule) {
+        if (IsTracked(window.hwnd) && rule.Matches(GetWindowIdentity(window.hwnd))) {
             window.restoreRequested = RestoreWindow(window.hwnd);
         }
     }
@@ -323,9 +496,14 @@ void HandleGesture(HWND hwnd, Action action) {
     }
 
     if (action == Action::Remember) {
-        Rule rule = GetRule(hwnd);
+        Rule rule = GetWindowIdentity(hwnd);
         if (rule.path.empty() || rule.windowClass.find_first_of(L"\r\n|>") != std::wstring::npos) {
             return;
+        }
+
+        std::wstring_view executable = ExecutableName(rule.path);
+        if (!EqualIgnoringCase(executable, L"msedge.exe") && !EqualIgnoringCase(executable, L"chrome.exe")) {
+            rule.title.clear();
         }
 
         if (std::ranges::find(g_rules, rule) == g_rules.end()) {
@@ -386,7 +564,7 @@ LRESULT CALLBACK MouseHook(int code, WPARAM message, LPARAM data) {
 
             return 1;
         }
-    } else if (!g_inMenu && (right || (g_closeToTray && !g_rules.empty()))) {
+    } else if (!g_inMenu && (right || (g_closeToTray && HasRules()))) {
         HWND hwnd = GetAncestor(WindowFromPoint(point), GA_ROOT);
         if (hwnd && InCaptionButtons(hwnd, point) && IsAppWindow(hwnd)) {
             LRESULT hit = CaptionHit(hwnd, point);
@@ -473,16 +651,33 @@ void ShowRulesMenu(POINT point) {
         return;
     }
 
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Forget a saved rule");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    for (size_t i = 0; i < rules.size(); ++i) {
-        const Rule& rule = rules[i];
-        std::wstring label = rule.path + L" [" + rule.windowClass + L"]";
+    auto appendRule = [&](UINT flags, UINT_PTR id, std::wstring label) {
         for (size_t at = 0; (at = label.find(L'&', at)) != std::wstring::npos; at += 2) {
             label.insert(at, 1, L'&');
         }
 
-        AppendMenuW(menu, MF_STRING, i + 1, label.c_str());
+        AppendMenuW(menu, MF_STRING | flags, id, label.c_str());
+    };
+
+    if (!rules.empty()) {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Forget a rule saved by right-clicking Close");
+        for (size_t i = 0; i < rules.size(); ++i) {
+            const Rule& rule = rules[i];
+            std::wstring label(ExecutableName(rule.path));
+            label += L" — " + (rule.title.empty() ? rule.windowClass : rule.title);
+            appendRule(0, i + 1, std::move(label));
+        }
+    }
+
+    if (!g_applicationRules.empty()) {
+        if (!rules.empty()) {
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Application rules from Windhawk Settings");
+        for (const auto& rule : g_applicationRules) {
+            appendRule(MF_GRAYED, 0, rule.text);
+        }
     }
 
     UINT command = ShowMenu(menu, point);
@@ -527,7 +722,7 @@ void OnTrayIcon(UINT id, UINT event, POINT point) {
 
         AppendMenuW(menu, MF_STRING, 1, L"Restore window");
         AppendMenuW(menu, MF_STRING, 2, L"Close window");
-        if (IsRemembered(hwnd)) {
+        if (FindSavedRule(GetWindowIdentity(hwnd)) != g_rules.end()) {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, 3, L"Forget this rule");
         }
@@ -554,9 +749,14 @@ void OnTrayIcon(UINT id, UINT event, POINT point) {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             break;
-        case 3:
-            ForgetRule(GetRule(hwnd));
+        case 3: {
+            auto rule = FindSavedRule(GetWindowIdentity(hwnd));
+            if (rule != g_rules.end()) {
+                ForgetRule(*rule);
+            }
+
             break;
+        }
     }
 }
 
@@ -583,6 +783,8 @@ LRESULT CALLBACK ControllerProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
         case kSettingsMessage:
             g_rightClickMinimize = Wh_GetIntSetting(L"rightClickMinimize");
             g_closeToTray = Wh_GetIntSetting(L"closeToTray");
+            LoadApplicationRules();
+            UpdateRulesIcon();
             return 0;
         case kStopMessage:
             g_stopping = true;
