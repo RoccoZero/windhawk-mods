@@ -2,7 +2,7 @@
 // @id                  remember-apps-in-tray
 // @name                Remember Apps in Tray
 // @description         Right-click Close to remember which apps should go to the tray when minimized.
-// @version             1.3.1
+// @version             1.3.2
 // @author              RoccoZero
 // @github              https://github.com/RoccoZero
 // @include             windhawk-mod-elevated.exe
@@ -23,9 +23,9 @@
 - **Left-click a window's tray icon** to restore it. **Right-click** for Restore,
   Close window, or Forget this rule. Close window asks the application to close
   normally, so it can still prompt you to save.
-- **Click the Remember Apps in Tray icon** to see your rules. Edit or remove
-  rules from Windhawk Settings. If Windhawk cannot write to Settings, the tray
-  menu lets you remove rules stored locally by the shortcut.
+- Edit or remove rules in **Windhawk Settings → Application rules**. If a rule
+  was saved locally because Windhawk could not write to Settings, use **Forget
+  this rule** in the hidden window's tray menu.
 
 In Windhawk Settings, **Send to tray on Close** also sends remembered windows
 to the tray when you left-click their title-bar Close button. This is on by
@@ -107,7 +107,6 @@ constexpr UINT kGestureMessage = WM_APP + 2;
 constexpr UINT kSettingsMessage = WM_APP + 3;
 constexpr UINT kStopMessage = WM_APP + 4;
 constexpr UINT_PTR kMaintenanceTimer = 1;
-constexpr UINT kRulesIcon = 1;
 
 bool EqualIgnoringCase(std::wstring_view left, std::wstring_view right) {
     return left.size() == right.size() &&
@@ -131,7 +130,6 @@ struct Rule {
 };
 
 struct ApplicationRule {
-    std::wstring text;
     std::wstring executable;
     std::wstring title;
     std::optional<std::wregex> expression;
@@ -168,12 +166,11 @@ HANDLE g_started;
 HHOOK g_mouseHook;
 HWINEVENTHOOK g_minimizeHook;
 UINT g_taskbarCreated;
-bool g_rulesIconAdded;
 bool g_rightClickMinimize;
 bool g_closeToTray;
 bool g_inMenu;
 bool g_stopping;
-UINT g_nextIconId = kRulesIcon + 1;
+UINT g_nextIconId = 1;
 Gesture g_rightGesture;
 Gesture g_leftGesture;
 std::vector<Rule> g_rules;
@@ -304,12 +301,12 @@ void LoadApplicationRules() {
             }
 
             captured.title = DecodeTitle(captured.title);
-            g_applicationRules.push_back({.text = std::move(text), .captured = std::move(captured)});
+            g_applicationRules.push_back({.captured = std::move(captured)});
             continue;
         }
 
         size_t space = text.find_first_of(L" \t");
-        ApplicationRule rule{.text = text, .executable = text.substr(0, space)};
+        ApplicationRule rule{.executable = text.substr(0, space)};
         if (space != std::wstring::npos) {
             std::wstring_view title = TrimRule(std::wstring_view(text).substr(space + 1));
             if (title.starts_with(L"regex:")) {
@@ -531,8 +528,8 @@ HICON CopyAppIcon(HWND hwnd) {
     return copy ? copy : CopyIcon(LoadIconW(nullptr, IDI_APPLICATION));
 }
 
-bool AddIcon(UINT id, PCWSTR title, HWND app = nullptr) {
-    HICON icon = app ? CopyAppIcon(app) : CopyIcon(LoadIconW(nullptr, IDI_INFORMATION));
+bool AddIcon(UINT id, PCWSTR title, HWND app) {
+    HICON icon = CopyAppIcon(app);
     if (!icon) {
         return false;
     }
@@ -560,15 +557,6 @@ void DeleteIcon(UINT id) {
     Shell_NotifyIconW(NIM_DELETE, &data);
 }
 
-void UpdateRulesIcon() {
-    if (!HasRules() && g_rulesIconAdded) {
-        DeleteIcon(kRulesIcon);
-        g_rulesIconAdded = false;
-    } else if (HasRules() && !g_rulesIconAdded) {
-        g_rulesIconAdded = AddIcon(kRulesIcon, L"Remember Apps in Tray — saved rules");
-    }
-}
-
 bool IsTracked(HWND hwnd) {
     return GetPropW(hwnd, kHiddenProperty) != nullptr;
 }
@@ -582,7 +570,7 @@ bool HideWindow(HWND hwnd) {
         return false;
     }
 
-    if (g_windows.size() >= 0xFFFF - kRulesIcon) {
+    if (g_windows.size() >= 0xFFFF) {
         return false;
     }
 
@@ -590,7 +578,7 @@ bool HideWindow(HWND hwnd) {
     do {
         id = g_nextIconId++;
         if (g_nextIconId > 0xFFFF) {
-            g_nextIconId = kRulesIcon + 1;
+            g_nextIconId = 1;
         }
     } while (std::ranges::find(g_windows, id, &TrayWindow::id) != g_windows.end());
 
@@ -629,7 +617,6 @@ void ForgetRule(Rule rule) {
         }
     }
 
-    UpdateRulesIcon();
 }
 
 void HandleGesture(HWND hwnd, Action action) {
@@ -656,7 +643,6 @@ void HandleGesture(HWND hwnd, Action action) {
             }
 
             g_publishRules = true;
-            UpdateRulesIcon();
         }
     }
 
@@ -770,7 +756,6 @@ void MaintainWindows() {
         return true;
     });
 
-    UpdateRulesIcon();
 }
 
 UINT ShowMenu(HMENU menu, POINT point) {
@@ -788,55 +773,6 @@ UINT ShowMenu(HMENU menu, POINT point) {
     return g_stopping ? 0 : command;
 }
 
-void ShowRulesMenu(POINT point) {
-    auto rules = g_rules;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) {
-        return;
-    }
-
-    auto appendRule = [&](UINT flags, UINT_PTR id, std::wstring label) {
-        for (size_t at = 0; (at = label.find(L'&', at)) != std::wstring::npos; at += 2) {
-            label.insert(at, 1, L'&');
-        }
-
-        AppendMenuW(menu, MF_STRING | flags, id, label.c_str());
-    };
-
-    if (!rules.empty()) {
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Forget a locally saved rule");
-        for (size_t i = 0; i < rules.size(); ++i) {
-            const Rule& rule = rules[i];
-            std::wstring label(ExecutableName(rule.path));
-            label += L" — " + (rule.title.empty() ? rule.windowClass : rule.title);
-            appendRule(g_ruleBeingWritten == rule ? MF_GRAYED : 0, i + 1, std::move(label));
-        }
-    }
-
-    if (!g_applicationRules.empty()) {
-        if (!rules.empty()) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        }
-
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Application rules from Windhawk Settings");
-        for (const auto& rule : g_applicationRules) {
-            if (rule.captured) {
-                const Rule& captured = *rule.captured;
-                std::wstring label(ExecutableName(captured.path));
-                label += L" — " + (captured.title.empty() ? captured.windowClass : captured.title);
-                appendRule(MF_GRAYED, 0, std::move(label));
-            } else {
-                appendRule(MF_GRAYED, 0, rule.text);
-            }
-        }
-    }
-
-    UINT command = ShowMenu(menu, point);
-    if (command && command <= rules.size()) {
-        ForgetRule(rules[command - 1]);
-    }
-}
-
 void OnTrayIcon(UINT id, UINT event, POINT point) {
     bool select = event == WM_LBUTTONUP || event == NIN_KEYSELECT;
     if ((event != WM_CONTEXTMENU && !select) || g_inMenu) {
@@ -851,11 +787,6 @@ void OnTrayIcon(UINT id, UINT event, POINT point) {
         } else {
             GetCursorPos(&point);
         }
-    }
-
-    if (id == kRulesIcon) {
-        ShowRulesMenu(point);
-        return;
     }
 
     auto item = std::ranges::find(g_windows, id, &TrayWindow::id);
@@ -913,7 +844,6 @@ void OnTrayIcon(UINT id, UINT event, POINT point) {
 
 LRESULT CALLBACK ControllerProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     if (g_taskbarCreated && message == g_taskbarCreated) {
-        g_rulesIconAdded = false;
         for (auto& window : g_windows) {
             window.iconAdded = false;
         }
@@ -935,7 +865,6 @@ LRESULT CALLBACK ControllerProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM l
             g_rightClickMinimize = Wh_GetIntSetting(L"rightClickMinimize");
             g_closeToTray = Wh_GetIntSetting(L"closeToTray");
             LoadApplicationRules();
-            UpdateRulesIcon();
             return 0;
         case kStopMessage:
             g_stopping = true;
@@ -989,7 +918,6 @@ DWORD WINAPI ControllerThread(void*) {
         SendMessageW(g_controller, kSettingsMessage, 0, 0);
         LoadRules();
         g_publishRules = !g_rules.empty();
-        UpdateRulesIcon();
         EnumWindows(RecoverWindow, 0);
 
         SetEvent(g_started);
@@ -1027,7 +955,6 @@ DWORD WINAPI ControllerThread(void*) {
             DeleteIcon(window.id);
         }
 
-        DeleteIcon(kRulesIcon);
         DestroyWindow(g_controller);
     }
 
