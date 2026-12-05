@@ -2,9 +2,10 @@
 // @id                  remember-apps-in-tray
 // @name                Remember Apps in Tray
 // @description         Right-click Close to remember which apps should go to the tray when minimized.
-// @version             1.0
+// @version             1.1
 // @author              RoccoZero
 // @github              https://github.com/RoccoZero
+// @include             windhawk-mod-elevated.exe
 // @include             windhawk.exe
 // @compilerOptions     -ldwmapi -lshell32
 // ==/WindhawkMod==
@@ -31,8 +32,12 @@ default. Keyboard shortcuts such as Alt+F4 still close the window normally.
 Rules match the executable's full path and the window class. A rule applies to
 all windows with that combination, so browser windows that share a class
 cannot be selected individually. Shortcuts support standard caption buttons
-on Windows 10 and 11. Applications with custom controls or higher privileges
-may not be supported.
+on Windows 10 and 11.
+
+Windhawk 2.0 uses its elevated tool host when available so the shortcuts also
+work on elevated applications. A regular Windhawk installation can start the
+elevated host for a user who can elevate. With portable Windhawk, run Windhawk
+as administrator to use that host.
 
 Unlike the catalog's [Minimize to tray](https://windhawk.net/mods/minimize-to-tray)
 mod, which is designed for one-off hiding, the main feature here is remembering
@@ -617,8 +622,11 @@ DWORD WINAPI ControllerThread(void*) {
     g_controller = CreateWindowExW(WS_EX_TOOLWINDOW, kControllerClass, L"Remember Apps in Tray",
                                    WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
 
-    if (g_controller) {
-        g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    // Explorer may be at a lower integrity level than the tool host.
+    if (g_controller && g_taskbarCreated &&
+        ChangeWindowMessageFilterEx(g_controller, kTrayMessage, MSGFLT_ALLOW, nullptr) &&
+        ChangeWindowMessageFilterEx(g_controller, g_taskbarCreated, MSGFLT_ALLOW, nullptr)) {
         g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, instance, 0);
         g_minimizeHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART,
                                        nullptr, OnMinimize, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -696,6 +704,9 @@ void WhTool_ModUninit() {
     CloseHandle(g_thread);
 }
 
+#if __has_include(<windhawk_tool_mod.h>)
+#include <windhawk_tool_mod.h>
+#else
 ////////////////////////////////////////////////////////////////////////////////
 // Windhawk tool mod implementation for mods which don't need to inject to other
 // processes or hook other functions. Context:
@@ -874,3 +885,4 @@ void Wh_ModUninit() {
     WhTool_ModUninit();
     ExitProcess(0);
 }
+#endif
