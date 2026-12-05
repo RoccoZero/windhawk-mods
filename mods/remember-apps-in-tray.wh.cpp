@@ -2,7 +2,7 @@
 // @id                  remember-apps-in-tray
 // @name                Remember Apps in Tray
 // @description         Right-click Close to remember which apps should go to the tray when minimized.
-// @version             1.3
+// @version             1.3.1
 // @author              RoccoZero
 // @github              https://github.com/RoccoZero
 // @include             windhawk-mod-elevated.exe
@@ -28,7 +28,7 @@
   menu lets you remove rules stored locally by the shortcut.
 
 In Windhawk Settings, **Send to tray on Close** also sends remembered windows
-to the tray when you left-click their title-bar Close button. This is off by
+to the tray when you left-click their title-bar Close button. This is on by
 default. Keyboard shortcuts such as Alt+F4 still close the window normally.
 
 ### Application rules
@@ -42,8 +42,9 @@ whose title is exactly Chatwoot. Other Edge windows keep their usual behavior.
 - **msedge.exe regex:^Chatwoot$** uses a case-sensitive ECMAScript expression.
 
 Use the actual Windows window title. The rules apply when you minimize a
-matching window. Enable **Send to tray on Close** to apply them to a left
-click on × as well. Caption shortcuts work on Windows 10 and 11.
+matching window or left-click its Close button. To keep the regular Close
+behavior, turn off **Send to tray on Close**. Caption shortcuts work on
+Windows 10 and 11.
 
 Windhawk 2.0 uses its elevated tool host when available so the shortcuts also
 work on elevated applications. A regular Windhawk installation can start the
@@ -65,7 +66,7 @@ windows that were hidden before it exited.
 /*
 - rightClickMinimize: true
   $name: Right-click Minimize to send a window to the tray
-- closeToTray: false
+- closeToTray: true
   $name: Send to tray on Close
   $description: Left-clicking the title-bar Close button hides windows that match an application rule.
 - applicationRules: [""]
